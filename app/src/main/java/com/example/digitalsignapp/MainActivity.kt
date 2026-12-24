@@ -1,5 +1,6 @@
 package com.example.digitalsignapp
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -14,6 +15,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.widget.Toast
@@ -54,6 +56,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -65,11 +69,118 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.Signature
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+// ==========================================
+// 0. 1-MONTH LICENSE & ADMIN LOCK MANAGER
+// ==========================================
+object LicenseManager {
+    private const val PREFS_NAME = "digisign_license_prefs"
+    private const val KEY_EXPIRY = "exp_ts"
+    private const val KEY_LAST_SEEN = "last_seen_ts"
+    private const val KEY_CYCLE = "cycle_cnt"
+    private const val KEY_TAMPERED = "time_tampered"
+
+    // YAHAN APNA SECRET ADMIN PIN AUR SALT BADAL SAKTE HAIN
+    const val MASTER_ADMIN_PIN = "778899"
+    private const val SECRET_SALT = "DigitalSignPro#2027_SecretKey"
+    private const val ONE_MONTH_MS = 30L * 24L * 60L * 60L * 1000L
+
+    data class LicenseStatus(
+        val isActive: Boolean,
+        val daysLeft: Int,
+        val requestCode: String,
+        val isTampered: Boolean
+    )
+
+    private fun sha256SixDigits(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+        val raw = ((bytes[0].toInt() and 0xFF) shl 24) or
+                ((bytes[1].toInt() and 0xFF) shl 16) or
+                ((bytes[2].toInt() and 0xFF) shl 8) or
+                (bytes[3].toInt() and 0xFF)
+        val positive = raw and 0x7FFFFFFF
+        return ((positive % 900000) + 100000).toString()
+    }
+
+    @SuppressLint("HardwareIds")
+    private fun getDeviceId(context: Context): String {
+        return Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            ?: "UNKNOWN_DEVICE"
+    }
+
+    fun checkStatus(context: Context): LicenseStatus {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+
+        if (!prefs.contains(KEY_EXPIRY)) {
+            prefs.edit()
+                .putLong(KEY_EXPIRY, now + ONE_MONTH_MS)
+                .putLong(KEY_LAST_SEEN, now)
+                .putInt(KEY_CYCLE, 1)
+                .putBoolean(KEY_TAMPERED, false)
+                .apply()
+        }
+
+        val lastSeen = prefs.getLong(KEY_LAST_SEEN, now)
+        var tampered = prefs.getBoolean(KEY_TAMPERED, false)
+
+        if (now + 3600_000L < lastSeen) {
+            tampered = true
+            prefs.edit().putBoolean(KEY_TAMPERED, true).apply()
+        } else if (now > lastSeen) {
+            prefs.edit().putLong(KEY_LAST_SEEN, now).apply()
+        }
+
+        val expiry = prefs.getLong(KEY_EXPIRY, 0L)
+        val cycle = prefs.getInt(KEY_CYCLE, 1)
+        val remainingMs = expiry - now
+        val isActive = !tampered && remainingMs > 0L
+        val daysLeft = if (isActive) ceil(remainingMs / (24.0 * 60.0 * 60.0 * 1000.0)).toInt() else 0
+
+        val reqCode = sha256SixDigits("${getDeviceId(context)}:$cycle")
+        return LicenseStatus(isActive, daysLeft, reqCode, tampered)
+    }
+
+    fun generateUnlockCode(requestCode: String): String {
+        return sha256SixDigits("${requestCode.trim()}:$SECRET_SALT")
+    }
+
+    fun tryUnlock(context: Context, enteredCode: String): Boolean {
+        val status = checkStatus(context)
+        val expected = generateUnlockCode(status.requestCode)
+        if (enteredCode.trim() == expected) {
+            renewForOneMonth(context)
+            return true
+        }
+        return false
+    }
+
+    fun renewForOneMonth(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val nextCycle = prefs.getInt(KEY_CYCLE, 1) + 1
+        prefs.edit()
+            .putLong(KEY_EXPIRY, now + ONE_MONTH_MS)
+            .putLong(KEY_LAST_SEEN, now)
+            .putInt(KEY_CYCLE, nextCycle)
+            .putBoolean(KEY_TAMPERED, false)
+            .apply()
+    }
+
+    fun forceExpireForTest(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putLong(KEY_EXPIRY, System.currentTimeMillis() - 1000L)
+            .apply()
+    }
+}
 
 // ==========================================
 // 1. BIOMETRIC LOCK HELPER
@@ -429,6 +540,11 @@ class MainActivity : FragmentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DigitalSignatureApp(activity: FragmentActivity) {
+    val context = LocalContext.current
+    var licenseStatus by remember { mutableStateOf(LicenseManager.checkStatus(context)) }
+    var titleTapCount by remember { mutableIntStateOf(0) }
+    var showAdminDialog by remember { mutableStateOf(false) }
+
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("Draw Sign", "PDF / Photo", "Any File (.sig)")
     var savedSignatureBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -436,40 +552,256 @@ fun DigitalSignatureApp(activity: FragmentActivity) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Digital Signature Pro") },
+                title = {
+                    Column(
+                        modifier = Modifier.clickable {
+                            titleTapCount++
+                            if (titleTapCount >= 5) {
+                                titleTapCount = 0
+                                showAdminDialog = true
+                            }
+                        }
+                    ) {
+                        Text("Digital Signature Pro", fontSize = 18.sp)
+                        Text(
+                            text = if (licenseStatus.isActive)
+                                "Valid: ${licenseStatus.daysLeft} days left"
+                            else
+                                "License Expired (Locked)",
+                            fontSize = 11.sp,
+                            color = if (licenseStatus.isActive) Color(0xFF1B5E20) else Color.Red
+                        )
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.primaryContainer
                 )
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
-            TabRow(selectedTabIndex = selectedTab) {
-                tabs.forEachIndexed { index, title ->
-                    Tab(
-                        selected = selectedTab == index,
-                        onClick = { selectedTab = index },
-                        text = { Text(title, maxLines = 1, fontSize = 13.sp) }
-                    )
+        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+            if (!licenseStatus.isActive) {
+                LicenseLockScreen(
+                    status = licenseStatus,
+                    onUnlocked = {
+                        licenseStatus = LicenseManager.checkStatus(context)
+                    }
+                )
+            } else {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    TabRow(selectedTabIndex = selectedTab) {
+                        tabs.forEachIndexed { index, title ->
+                            Tab(
+                                selected = selectedTab == index,
+                                onClick = { selectedTab = index },
+                                text = { Text(title, maxLines = 1, fontSize = 13.sp) }
+                            )
+                        }
+                    }
+
+                    when (selectedTab) {
+                        0 -> SignaturePadTab(
+                            onSignatureReady = { bitmap -> savedSignatureBitmap = bitmap },
+                            onGoToVisualSign = { selectedTab = 1 }
+                        )
+
+                        1 -> VisualSignTab(
+                            activity = activity,
+                            signatureBitmap = savedSignatureBitmap,
+                            onNeedSignature = { selectedTab = 0 }
+                        )
+
+                        2 -> CryptoSignTab(activity = activity)
+                    }
                 }
-            }
-
-            when (selectedTab) {
-                0 -> SignaturePadTab(
-                    onSignatureReady = { bitmap -> savedSignatureBitmap = bitmap },
-                    onGoToVisualSign = { selectedTab = 1 }
-                )
-
-                1 -> VisualSignTab(
-                    activity = activity,
-                    signatureBitmap = savedSignatureBitmap,
-                    onNeedSignature = { selectedTab = 0 }
-                )
-
-                2 -> CryptoSignTab(activity = activity)
             }
         }
     }
+
+    if (showAdminDialog) {
+        AdminGeneratorDialog(
+            onDismiss = { showAdminDialog = false },
+            onStatusChanged = {
+                licenseStatus = LicenseManager.checkStatus(context)
+            }
+        )
+    }
+}
+
+@Composable
+fun LicenseLockScreen(
+    status: LicenseManager.LicenseStatus,
+    onUnlocked: () -> Unit
+) {
+    val context = LocalContext.current
+    var enteredCode by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp)
+            .verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text("🔒 App Locked", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB71C1C))
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = if (status.isTampered)
+                "Phone ki Date/Time badalne ki wajah se security lock lag gaya hai."
+            else
+                "Aapki 1 Month (30 Days) ki validity khatam ho gayi hai.",
+            textAlign = TextAlign.Center,
+            fontSize = 15.sp
+        )
+        Spacer(modifier = Modifier.height(18.dp))
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp).fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Aapka Request Code:", fontSize = 13.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = status.requestCode,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 4.sp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    "Agle 1 mahine ke liye kholne hetu ye code Developer ko bhejein.",
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        OutlinedTextField(
+            value = enteredCode,
+            onValueChange = { enteredCode = it },
+            label = { Text("6-Digit Unlock Code Dalein") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        if (errorMsg.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(errorMsg, color = Color.Red, fontSize = 13.sp)
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Button(
+            onClick = {
+                if (LicenseManager.tryUnlock(context, enteredCode)) {
+                    Toast.makeText(context, "App agle 30 dino ke liye unlock ho gaya!", Toast.LENGTH_LONG).show()
+                    onUnlocked()
+                } else {
+                    errorMsg = "Galat Unlock Code! Sahi code dalein."
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Unlock for 1 Month")
+        }
+    }
+}
+
+@Composable
+fun AdminGeneratorDialog(
+    onDismiss: () -> Unit,
+    onStatusChanged: () -> Unit
+) {
+    val context = LocalContext.current
+    var pinInput by remember { mutableStateOf("") }
+    var isAdminUnlocked by remember { mutableStateOf(false) }
+    var pinError by remember { mutableStateOf("") }
+
+    var customerReqCode by remember { mutableStateOf("") }
+    var generatedUnlockCode by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Admin Panel (Only Owner)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!isAdminUnlocked) {
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { pinInput = it },
+                        label = { Text("Master Admin PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                    if (pinError.isNotEmpty()) {
+                        Text(pinError, color = Color.Red, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = {
+                            if (pinInput == LicenseManager.MASTER_ADMIN_PIN) {
+                                isAdminUnlocked = true
+                                pinError = ""
+                            } else {
+                                pinError = "Galat Admin PIN!"
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Verify Owner") }
+                } else {
+                    Text("Kisi bhi phone ka Unlock Code banayein:", fontWeight = FontWeight.Medium)
+                    OutlinedTextField(
+                        value = customerReqCode,
+                        onValueChange = {
+                            customerReqCode = it
+                            generatedUnlockCode = if (it.trim().length >= 6)
+                                LicenseManager.generateUnlockCode(it)
+                            else ""
+                        },
+                        label = { Text("Customer Request Code") },
+                        singleLine = true
+                    )
+                    if (generatedUnlockCode.isNotEmpty()) {
+                        Text(
+                            "Unlock Code: $generatedUnlockCode",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF107C10)
+                        )
+                    }
+                    HorizontalDivider()
+                    OutlinedButton(
+                        onClick = {
+                            LicenseManager.renewForOneMonth(context)
+                            onStatusChanged()
+                            Toast.makeText(context, "Is phone ko +30 days mil gaye!", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Renew This Phone (+30 Days)") }
+
+                    OutlinedButton(
+                        onClick = {
+                            LicenseManager.forceExpireForTest(context)
+                            onStatusChanged()
+                            onDismiss()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Test Lock Screen Now") }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
 }
 
 @Composable
